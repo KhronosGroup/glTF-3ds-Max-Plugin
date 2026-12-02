@@ -350,6 +350,9 @@ class glTFImporter_Core
 public:
 	int ImportPreProcess(const TCHAR* filename, BOOL suppressPrompts, int ver);
 	BOOL ImportScene(BOOL suppressPrompts);
+	bool PrepareGaussianSplats(std::string& error);
+	void AttachGaussianSplats(cgltf_mesh* mesh, INode* root, cgltf_primitive* primary);
+	std::map<const cgltf_primitive*, std::shared_ptr<SingleRefMaker>> m_GaussianSplats;
 
 	BOOL GetDataList(std::vector<float>& data, cgltf_accessor *acc);
 	void SetSparseData(std::vector<float>& retVal, cgltf_accessor *acc);

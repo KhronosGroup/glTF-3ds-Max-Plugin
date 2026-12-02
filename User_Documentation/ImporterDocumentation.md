@@ -21,6 +21,14 @@ glTF 1.0 is not supported.
 * **Vertex Deformation**: Skin, Morph
 * **Custom Attributes**: Scene, Node, and Material data (stored in `extras`)
 
+### Gaussian splats
+
+Use **File > Import** to open a glTF or GLB containing the [`KHR_gaussian_splatting` ellipse kernel](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_gaussian_splatting/README.md). In 3ds Max 2027.3 and later, the importer creates a native Gaussian Splat object for each splat primitive. It reads uncompressed glTF accessors, including spherical harmonics through degree 3, from GLB, embedded base64, or external BIN buffers.
+
+The native object's **Source File** is a generated PLY in the `.gltf-splats` directory beside the glTF. If that directory cannot be written, the importer uses `%LOCALAPPDATA%/Khronos/glTF-3ds-Max-Plugin/Splats`. Identical PLY data shares a SHA-256 filename. Include the PLY dependencies when moving a saved Max scene. To refresh edited glTF splat data, reimport the original file.
+
+On versions without the native Gaussian Splat object, optional splats use the ordinary point-primitive import path. A file that lists `KHR_gaussian_splatting` in `extensionsRequired` needs a version with the native object.
+
 ### Importer Limitations
 
 - Only mesh vertex/normal can be morphed. 

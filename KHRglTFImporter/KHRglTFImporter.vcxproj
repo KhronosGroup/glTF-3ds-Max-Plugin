@@ -184,6 +184,7 @@
     <ClCompile Include="SourceFiles\KHRglTFTool.cpp" />
     <ClCompile Include="SourceFiles\KHR_animation_pointer.cpp" />
     <ClCompile Include="SourceFiles\KHR_collision_shapes.cpp" />
+    <ClCompile Include="SourceFiles\KHR_gaussian_splatting.cpp" />
     <ClCompile Include="SourceFiles\KTX2Reader.cpp" />
     <ClCompile Include="SourceFiles\Materials.cpp" />
     <ClCompile Include="SourceFiles\MimeTypes.cpp" />
