@@ -191,7 +191,15 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 	//NewMesh.setSmoothFlags(1);
 
 	cgltf_mesh* mesh = node->mesh;
-	if (!pname) name = StringToWString(mesh->name);
+	if (!pname && mesh->name) name = StringToWString(mesh->name);
+
+	// Keep the glTF node as the transform/animation owner. Additional splat
+	// primitives are children with identity local transforms.
+	cgltf_primitive* firstRegular = nullptr;
+	for (size_t i = 0; i < mesh->primitives_count; ++i) {
+		if (!m_GaussianSplats.count(&mesh->primitives[i])) { firstRegular = &mesh->primitives[i]; break; }
+	}
+	cgltf_primitive* primary = !firstRegular && mesh->primitives_count ? &mesh->primitives[0] : nullptr;
 
 	if (m_Instancing) {
 		INode* pInstanceNode = m_MeshNodeMap[mesh];
@@ -200,10 +208,23 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 			INode* pNode = GetCOREInterface()->CreateObjectNode(pObj);
 			pNode->SetName(name.c_str()); //StringToWString(name.C_Str()).c_str());
 			pNode->SetMtl(pInstanceNode->GetMtl());
+			AttachGaussianSplats(mesh, pNode, primary);
 			return pNode;
 		}
 	}
 
+	if (primary) {
+		Object* object = static_cast<Object*>(m_GaussianSplats.at(primary)->GetRef());
+		if (!m_Instancing && m_MeshNodeMap.count(mesh))
+			object = static_cast<Object*>(CloneRefHierarchy(object));
+		INode* root = GetCOREInterface()->CreateObjectNode(object);
+		if (!root) return nullptr;
+		root->SetName(name.c_str());
+		AttachGaussianSplats(mesh, root, primary);
+		AttachNodeExtensions(root, node);
+		m_MeshNodeMap[mesh] = root;
+		return root;
+	}
 	int VertOffset = 0;
 	int FaceOffset = 0;
 	int Tex1Offset = 0;
@@ -232,7 +253,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 	}
 
 	if (mesh->primitives_count > 0) {
-		cgltf_primitive* firstPrim = &mesh->primitives[0];
+		cgltf_primitive* firstPrim = firstRegular;
 		
 		ObjectType = GetPrimCategory(firstPrim->type);
 
@@ -288,6 +309,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 		// There is a possibility that primitives with maps and primitives without maps will be mixed together.
 		for (int i = 0; i < mesh->primitives_count; i++) {
 			cgltf_primitive* tmpPrim = &mesh->primitives[i];
+			if (m_GaussianSplats.count(tmpPrim)) continue;
 
 			if (findAttrAccessor(tmpPrim, "COLOR_0")) {
 				NewMesh.setMapSupport(0, TRUE);
@@ -310,6 +332,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 
 	for (int i = 0; i < mesh->primitives_count; i++) {
 		cgltf_primitive* pr = &mesh->primitives[i];
+		if (m_GaussianSplats.count(pr)) continue;
 		cgltf_draco_mesh_compression* mc = NULL;
 		if (pr->has_draco_mesh_compression) {
 			mc = &pr->draco_mesh_compression;
@@ -786,7 +809,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 		if (pCompositeMtl) {
 			//IMaterialViewportShading *p = (IMaterialViewportShading*)pCompositeMtl->GetInterface(IID_MATERIAL_VIEWPORT_SHADING);
 			if (pCompositeMtl->ClassID()== MaterialSwitcherClassID) {
-				size_t num = mesh->primitives[0].mappings_count;
+				size_t num = firstRegular->mappings_count;
 				IParamBlock2* pBlock = pCompositeMtl->GetParamBlock(0);
 				pBlock->SetCount(0, static_cast<int>(num));
 				pBlock->SetCount(1, static_cast<int>(num));
@@ -794,8 +817,8 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 				pBlock->SetValue(3, m_time, static_cast<int>(num));
 			}
 
-			cgltf_material_mapping *mappings = mesh->primitives[0].mappings;
-			for (int i = 0; i < mesh->primitives[0].mappings_count; i++) {
+			cgltf_material_mapping *mappings = firstRegular->mappings;
+			for (int i = 0; i < firstRegular->mappings_count; i++) {
 				cgltf_material *material = mappings[i].material;
 				Mtl *pMtl = m_MaterialMap[material];
 				tstring str = StringToWString(m_VariantTable[i].c_str());
@@ -837,7 +860,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 			}
 			else if (pCompositeMtl->ClassID() == CoronaSelectMtlID) {
 				IParamBlock2* pBlock = pCompositeMtl->GetParamBlock(0);
-				pBlock->SetValue(311, m_time, (int)(mesh->primitives[0].mappings_count));
+				pBlock->SetValue(311, m_time, (int)(firstRegular->mappings_count));
 			}
 			else {
 			}
@@ -849,7 +872,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 			pNode->SetMtl(mtlIdTable[0]);
 		}
 
-		if (mtlIdTable.size() > 1 && mesh->primitives[0].mappings_count==0) {
+		if (mtlIdTable.size() > 1 && firstRegular->mappings_count==0) {
 			MultiMtl* pNewMtl = NewDefaultMultiMtl();
 			pNewMtl->SetNumSubMtls(0);
 			int idx = 1;
@@ -861,6 +884,7 @@ INode* glTFImporter_Core::CreateMaxNode(cgltf_node* node, INode* pParent)
 		}
 	}
 
+	AttachGaussianSplats(mesh, pNode, nullptr);
 	AttachNodeExtensions(pNode, node);
 
 	if (ViewVertColor) {

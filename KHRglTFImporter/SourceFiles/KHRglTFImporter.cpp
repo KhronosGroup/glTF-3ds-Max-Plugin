@@ -1035,6 +1035,23 @@ BOOL glTFImporter_Core::ImportScene(BOOL suppressPrompts)
 	}
 
 
+	// Own the decoded objects until the scene nodes retain them. Clear on every
+	// exit, including a failed import before node creation.
+	struct SplatReferenceScope {
+		decltype(m_GaussianSplats)& objects;
+		~SplatReferenceScope() { objects.clear(); }
+	} splatReferences{m_GaussianSplats};
+	std::string splatError;
+	if (!PrepareGaussianSplats(splatError)) {
+		cgltf_free(m_glTF_data);
+		m_glTF_data = nullptr;
+		auto message = _T("KHR_gaussian_splatting: ") + StringToWString(splatError.c_str());
+		mprintf(_T("%s\n"), message.c_str());
+		if (!suppressPrompts)
+			MessageBox(GetCOREInterface()->GetMAXHWnd(), message.c_str(), _T("glTF Import"), MB_OK | MB_ICONERROR);
+		return FALSE;
+	}
+
 	m_NodeMap.clear();
 	m_MeshNodeMap.clear();
 	m_MaterialMap.clear();

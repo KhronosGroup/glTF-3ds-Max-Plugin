@@ -19,6 +19,9 @@
     <ClCompile Include="SourceFiles\KHR_collision_shapes.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="SourceFiles\KHR_gaussian_splatting.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="SourceFiles\KTX2Reader.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
