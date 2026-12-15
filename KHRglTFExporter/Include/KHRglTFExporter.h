@@ -51,6 +51,10 @@
 #include <map>
 #include <array>
 #include <filesystem>
+#include <list>
+#include <limits>
+#include <cmath>
+#include <type_traits>
 
 #include <meshdelta.h>
 #include <stdmat.h>
@@ -481,6 +485,24 @@ extern Mtl* GetSubMtlFromShellMtl(Mtl* pMtl);
 
 //======================================================================
 //======================================================================
+//======================================================================
+// Float -> integer quantization with range check.
+// Converting a floating point value that is out of range for the target integer type (or NaN) is undefined behavior in C++.
+// This rounds to nearest, saturates at the limits of Int and maps NaN to 0.
+//======================================================================
+template <typename Int>
+inline Int QuantizeClamped(double v)
+{
+	static_assert(std::is_integral<Int>::value, "QuantizeClamped needs an integer target type");
+	if (!(v == v)) return Int(0);	// NaN
+	v = std::round(v);
+	if (v <= static_cast<double>(std::numeric_limits<Int>::lowest())) return std::numeric_limits<Int>::lowest();
+	if (v >= static_cast<double>(std::numeric_limits<Int>::max()))    return std::numeric_limits<Int>::max();
+	return static_cast<Int>(v);
+}
+
+//======================================================================
+//======================================================================
 class glTFExporter_Core
 {
 public:
@@ -629,6 +651,21 @@ public:
 	// Appends `size` zero-filled bytes to the glTF binary buffer and returns a pointer to the start of the NEW chunk.
 	// The pointer is only valid until the next append. Throws std::length_error past 2 GB (m_BufferByteOffset is an int) or std::bad_alloc.
 	uint8_t* AppendBuffer(size_t size);
+
+	// Typed variant of AppendBuffer for filling a bufferView: appends byteLength zeroed bytes, points bv.buffer / byteOffset / byteLength
+	// at them and returns the start of the new chunk. Replaces the legacy sequence
+	//   bv.byteOffset = m_BufferByteOffset; void* p = SecureMemory(n); T* t = (T*)((char*)p + bv.byteOffset);
+	// The returned pointer is only valid until the next append. byteOffset must be aligned for T (asserted in debug builds).
+	template <typename T>
+	T* AppendBufferView(tinygltf::BufferView& bv, size_t byteLength)
+	{
+		static_assert(std::is_trivially_copyable<T>::value, "buffer data must be trivially copyable");
+		bv.buffer = 0;
+		bv.byteOffset = static_cast<size_t>(m_BufferByteOffset);
+		bv.byteLength = byteLength;
+		DbgAssert(bv.byteOffset % alignof(T) == 0);
+		return reinterpret_cast<T*>(AppendBuffer(byteLength));
+	}
 	
 	// TODO: refactor this fragile legacy allocation construct away. 
 	// TODO: Currently, ~38 call sites each repeat "offset = m_BufferByteOffset; ptr = SecureMemory(n) + offset" and pad to 4 bytes by hand.
@@ -651,7 +688,11 @@ public:
 		}
 	}
 
-	inline UINT findNodeIndex(INode *pNode) { return m_NodeMap[pNode]; }
+	inline UINT findNodeIndex(INode *pNode) {
+		const auto it = m_NodeMap.find(pNode);	// operator[] would insert a bogus entry for unknown nodes
+		DbgAssert(it != m_NodeMap.end());
+		return (it != m_NodeMap.end()) ? it->second : 0;
+	}
 
 	int findMaterialIndex(Mtl *pMtl) {
 		if (m_MaterialMap.count(pMtl) > 0) {
@@ -865,4 +906,5 @@ public:
 	BOOL m_Mesh_quantization_Used;
 
 	BOOL m_IncorrectSkinDataFound;
+	int m_DracoSkinTopBoneID = 0;	// bone used for vertices without skin assignment; set by CreateMeshData before CreateDracoMeshProp
 };

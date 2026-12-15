@@ -21,59 +21,60 @@
 #include <AssetManagement/iassetmanager.h>
 #include <AssetManagement/AssetUser.h>
 
+using namespace MaxSDK::AssetManagement;
 //----------------------------------------------------------
 //----------------------------------------------------------
 void glTFExporter_Core::CreateImageBuffer(void)
 {
-	/*
-	{
-		int idx = 0;
-		for (auto t : m_model.textures) {
-			t.source += m_model.bufferViews.size();
-			m_model.textures[idx++] = t;
-		}
-	}
-	*/
-
-	for (UINT it = 0; it < m_model.images.size();it++ ) {
-		tinygltf::Image *image = &m_model.images[it];
-		std::string fname = image->uri;
-		tstring wfname = StringToWString(fname.c_str());
-		if (!PathFileExists(wfname.c_str())) {
-			MaxSDK::AssetManagement::AssetUser asset = MaxSDK::AssetManagement::IAssetManager::GetInstance()->GetAsset(TSTR(wfname.c_str()), MaxSDK::AssetManagement::AssetType::kBitmapAsset);
-			MSTR str(wfname.c_str());
+	for (auto& image : m_model.images) {
+		tstring fname = StringToWString(image.uri.c_str());
+		if (!PathFileExists(fname.c_str())) {
+			// fallback: getting path from assetmanager
+			AssetUser asset = IAssetManager::GetInstance()->GetAsset(TSTR(fname.c_str()), AssetType::kBitmapAsset);
+			MSTR str(fname.c_str());
 			asset.GetFullFilePath(str);
-			fname = WStringToString(tstring(str));
+			fname = str.data();
 		}
 
-		struct stat stbuf;
-		stat(fname.c_str(), &stbuf);
-
-		int size = stbuf.st_size;
-
-		char *buf = (char*)malloc(size);
 		FILE* pFp = nullptr;
-		errno_t err = fopen_s(&pFp, fname.c_str(), "rb");
-		if (err ||!buf) continue;
+		errno_t err = _wfopen_s(&pFp, fname.c_str(), L"rb");
+		if (err || !pFp) 
+			continue;
 
-		fread(buf, sizeof(char), size, pFp);
+		_fseeki64(pFp, 0, SEEK_END);
+		const long long size = _ftelli64(pFp);
+		_fseeki64(pFp, 0, SEEK_SET);
+
+		if (size <= 0) { 
+			fclose(pFp); 
+			continue; 
+		}
+
+		std::vector<char> buf(static_cast<size_t>(size));
+		const size_t read = fread(buf.data(), 1, buf.size(), pFp);
 		fclose(pFp);
+		if (read != buf.size()) 
+			continue;
 
-		tinygltf::BufferView bfView;// = Create_glTFBufferView();
+		tinygltf::BufferView bfView;
 		bfView.buffer = 0;
-		bfView.byteOffset = m_BufferByteOffset;
-		bfView.byteLength = size;
-		//bfView.target = TINYGLTF_TARGET_ARRAY_BUFFER;
+		// keep every following bufferView 4 byte aligned (accessor offsets must be multiples of the component size)
+		{
+			const size_t mod = static_cast<size_t>(m_BufferByteOffset) % 4;
+			if (mod) AppendBuffer(4 - mod);
+		}
 
-		void *ptr = SecureMemory(bfView.byteLength);
-		memcpy((char*)ptr + bfView.byteOffset, buf, size);
-		free(buf);
+		uint8_t* pDst = AppendBufferView<uint8_t>(bfView, buf.size());
+		memcpy(pDst, buf.data(), buf.size());
 
 		m_model.bufferViews.push_back(bfView);
-		image->bufferView = m_model.bufferViews.size() - 1;
-		size_t idx = fname.find_last_of('.') + 1;
-		image->mimeType = MimeTypes::getType(&fname[idx]);
-		image->uri = "";
+		image.bufferView = static_cast<int>(m_model.bufferViews.size() - 1);
+
+		const size_t dot = fname.find_last_of(L'.');
+		const std::string ext = (dot == tstring::npos) ? std::string() : WStringToString(fname.substr(dot + 1));
+		const char* mime = MimeTypes::getType(ext.c_str());
+		image.mimeType = mime ? mime : "";	// getType() returns nullptr for unknown extensions, std::string from nullptr is UB
+		image.uri.clear();
 	}
 }
 

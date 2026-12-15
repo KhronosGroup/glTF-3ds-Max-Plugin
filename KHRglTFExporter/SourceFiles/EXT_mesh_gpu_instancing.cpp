@@ -89,12 +89,7 @@ int glTFExporter_Core::CreateInstanceTranslationSection(std::vector<Point3> &pos
 	accOut.count = pos.size();
 
 	tinygltf::BufferView bfViewOut;
-	bfViewOut.buffer = 0;
-	bfViewOut.byteOffset = m_BufferByteOffset;
-	bfViewOut.byteLength = (int)(accOut.count * sizeof(float) * 3);
-
-	void* ptr = SecureMemory((int)(bfViewOut.byteLength));
-	float* pData = (float*)((char*)ptr + bfViewOut.byteOffset);
+	float* pData = AppendBufferView<float>(bfViewOut, accOut.count * sizeof(float) * 3);
 	//Control *pPosC = pC->GetPositionController();
 	for (auto p : pos) {
 		*pData++ = p.x;
@@ -117,12 +112,7 @@ int glTFExporter_Core::CreateInstanceRotationSection(std::vector<Quat>& rot)
 	accOut.count = rot.size();
 
 	tinygltf::BufferView bfViewOut;
-	bfViewOut.buffer = 0;
-	bfViewOut.byteOffset = m_BufferByteOffset;
-	bfViewOut.byteLength = accOut.count * sizeof(float) * 4;
-
-	void* ptr = SecureMemory((int)(bfViewOut.byteLength));
-	float* pData = (float*)((char*)ptr + bfViewOut.byteOffset);
+	float* pData = AppendBufferView<float>(bfViewOut, accOut.count * sizeof(float) * 4);
 	for (auto r : rot) {
 		*pData++ = r.x;
 		*pData++ = r.y;
@@ -145,12 +135,7 @@ int glTFExporter_Core::CreateInstanceScaleSection(std::vector<Point3>& scl)
 	accOut.count = scl.size();
 
 	tinygltf::BufferView bfViewOut;
-	bfViewOut.buffer = 0;
-	bfViewOut.byteOffset = m_BufferByteOffset;
-	bfViewOut.byteLength = accOut.count * sizeof(float) * 3;
-
-	void* ptr = SecureMemory((int)(bfViewOut.byteLength));
-	float* pData = (float*)((char*)ptr + bfViewOut.byteOffset);
+	float* pData = AppendBufferView<float>(bfViewOut, accOut.count * sizeof(float) * 3);
 	for (auto s : scl) {
 		*pData++ = s.x;
 		*pData++ = s.y;

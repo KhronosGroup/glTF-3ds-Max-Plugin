@@ -73,12 +73,7 @@ void glTFExporter_Core::CreateSkin(INode *pNode, Modifier *pSkinMod)
 	acc.type = TINYGLTF_TYPE_MAT4;
 	acc.count = BoneNum;
 	tinygltf::BufferView bfView;// = Create_glTFBufferView();
-	bfView.buffer = 0;
-	bfView.byteOffset = m_BufferByteOffset;
-	bfView.byteLength = acc.count * sizeof(float) * 4*4;
-
-	void *ptr = SecureMemory((int)bfView.byteLength);
-	float *pmtx = (float*)((char*)ptr + bfView.byteOffset);
+	float *pmtx = AppendBufferView<float>(bfView, acc.count * sizeof(float) * 4*4);
 
 
 	if (m_Mesh_quantization_Used) {
@@ -123,8 +118,11 @@ void glTFExporter_Core::CreateSkin(INode *pNode, Modifier *pSkinMod)
 
 	m_model.skins.push_back(skin);
 
-	UINT idx = m_NodeMap[pNode];
-	m_model.nodes[idx].skin = (int)(m_model.skins.size() - 1);
+	const auto nodeIt = m_NodeMap.find(pNode);	// operator[] would insert a bogus entry for an unknown node
+	if (nodeIt != m_NodeMap.end() && nodeIt->second < m_model.nodes.size())
+		m_model.nodes[nodeIt->second].skin = (int)(m_model.skins.size() - 1);
+	else
+		DbgAssert(!"Skinned node not found in node map");
 }
 
 
