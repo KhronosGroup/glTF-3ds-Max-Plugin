@@ -34,6 +34,33 @@
 static Mesh* s_pBaseMesh = NULL;
 static draco::Mesh* s_pDracoMesh = NULL;
 static draco::EncoderBuffer s_buffer;
+static const Matrix3* s_pOffsetTM = nullptr;	// pivot offset the positions were encoded with (valid only while morph targets are built)
+
+//======================================================================
+// Read-only view of the (faceID * 10 + corner) -> attribute index map.
+// std::map::operator[] silently inserts missing keys (and cannot be used on a const map); this view looks the key up
+// without modifying the map and returns 0 (after a DbgAssert) when the key is missing, so a corrupt table can't grow the map
+// or produce garbage indices. Implicitly constructible from std::map<int,int>& so call sites are unchanged.
+//======================================================================
+class VertPropMapRef {
+public:
+	VertPropMapRef(const std::map<int, int>& m) : m_map(m) {}
+
+	int operator[](int key) const
+	{
+		const auto it = m_map.find(key);
+		if (it == m_map.end()) {
+			DbgAssert(!"vertPropMap: missing key");
+			return 0;
+		}
+		return it->second;
+	}
+
+	size_t size() const { return m_map.size(); }
+
+private:
+	const std::map<int, int>& m_map;
+};
 
 
 
@@ -49,17 +76,34 @@ void GetDracoMeshIndexList(draco::EncoderBuffer &EncoBuffer, std::vector<int>& t
 	buffer.Init((char*)EncoBuffer.data(), EncoBuffer.size());
 
 	auto statusor = decoder.DecodeMeshFromBuffer(&buffer);
+	if (!statusor.ok()) {	// .value() on a failed StatusOr is undefined behavior
+		DbgAssert(!"Draco decode failed");
+		return;
+	}
 	std::unique_ptr<draco::Mesh> in_mesh = std::move(statusor).value();
 	draco::Mesh* pMesh = in_mesh.get();
+	if (!pMesh) return;
 	auto attr = pMesh->GetNamedAttribute(draco::GeometryAttribute::POSITION);
-	for (draco::PointIndex i(0); i < attr->indices_map_size(); i++) {
+	if (!attr) return;
+	mappedPos.clear();
+	dracoPos.clear();
+
+	// per decoded point: index of its attribute value, and the position it resolves to
+	const uint32_t numPoints = static_cast<uint32_t>(attr->indices_map_size());
+	for (uint32_t p = 0; p < numPoints; p++) {
+		const draco::PointIndex i(p);
 		tbl.push_back(attr->mapped_index(i).value());
-		Point3 val;
-		attr->GetMappedValue(i, &val);
-		mappedPos.push_back(val);
-		float v[3];
-		attr->GetValue((draco::AttributeValueIndex)i.value(), v);
-		dracoPos.push_back(Point3(v));
+		float val[3] = { 0.0f, 0.0f, 0.0f };
+		attr->GetMappedValue(i, val);
+		mappedPos.push_back(Point3(val[0], val[1], val[2]));
+	}
+
+	// per attribute value (there can be fewer values than points; reading values by point index runs past the end)
+	const uint32_t numValues = static_cast<uint32_t>(attr->size());
+	for (uint32_t k = 0; k < numValues; k++) {
+		float v[3] = { 0.0f, 0.0f, 0.0f };
+		attr->GetValue(draco::AttributeValueIndex(k), v);
+		dracoPos.push_back(Point3(v[0], v[1], v[2]));
 	}
 }
 
@@ -86,7 +130,65 @@ void GetDracoMeshIndexList2(std::vector<int>& tbl, std::vector<Point3>& dracoPos
 //======================================================================
 // Build morph target weight table
 //======================================================================
-void SetDracoMorphTargetPositionTable(Modifier* pMod, int chID, const std::vector<VertexProp>& VertPropTable, std::vector<Point3>& targetPtTbl)
+void SetDracoMorphTargetPositionTable(Modifier* pMod, int chID, const std::vector<VertexProp>& VertPropTable, float scale, const Matrix3& OffsetTM, std::vector<Point3>& targetPtTbl)
+{
+	targetPtTbl.clear();
+	if (!s_pBaseMesh || !pMod) return;
+
+	MaxMorphModifier maxMorphModifier(pMod);
+	MaxMorphChannel mc = maxMorphModifier.GetMorphChannel(chID);
+
+	// Decode what was really written: one entry per point that survived Draco (may be fewer than VertPropTable.size())
+	std::vector<int> pointToValue;
+	std::vector<Point3> pointPos;
+	std::vector<Point3> valuePos;
+	GetDracoMeshIndexList(s_buffer, pointToValue, pointPos, valuePos);
+	if (pointPos.empty()) return;
+
+	const int numVerts = s_pBaseMesh->numVerts;
+
+	// Positions exactly as CreatePosDracoBuffer handed them to Draco (scaled and pivot-offset), so they can be compared with the decoded ones
+	std::vector<Point3> encodedPos(VertPropTable.size());
+	std::vector<char> usable(VertPropTable.size(), 0);
+	std::map<std::array<float, 3>, size_t> exactLookup;
+	for (size_t k = 0; k < VertPropTable.size(); ++k) {
+		const int orig = VertPropTable[k].originalIdx;
+		if (orig < 0 || orig >= numVerts) continue;
+		const Point3 p = s_pBaseMesh->verts[orig] * scale * OffsetTM;
+		encodedPos[k] = p;
+		usable[k] = 1;
+		exactLookup.emplace(std::array<float, 3>{ p.x, p.y, p.z }, k);	// keeps the first entry for identical positions
+	}
+
+	for (const Point3& dp : pointPos) {
+		size_t found = VertPropTable.size();	// == not found
+
+		const auto it = exactLookup.find(std::array<float, 3>{ dp.x, dp.y, dp.z });
+		if (it != exactLookup.end()) {
+			found = it->second;
+		}
+		else {	// no bit-identical position: take the nearest one
+			float best = std::numeric_limits<float>::max();
+			for (size_t k = 0; k < VertPropTable.size(); ++k) {
+				if (!usable[k]) continue;
+				const float d = (encodedPos[k] - dp).LengthSquared();
+				if (d < best) { best = d; found = k; }
+			}
+		}
+
+		if (found >= VertPropTable.size()) {
+			DbgAssert(!"Draco point could not be mapped to a source vertex");
+			targetPtTbl.push_back(Point3(0.0f, 0.0f, 0.0f));
+			continue;
+		}
+
+		const int orig = VertPropTable[found].originalIdx;
+		targetPtTbl.push_back(mc.GetMorphPoint(orig) - s_pBaseMesh->verts[orig]);
+	}
+}
+
+#if 0	// previous implementation: matched unscaled vertices against scaled Draco positions and assumed point count == VertPropTable.size()
+void SetDracoMorphTargetPositionTable_Old(Modifier* pMod, int chID, const std::vector<VertexProp>& VertPropTable, std::vector<Point3>& targetPtTbl)
 {
 	std::vector<Point3> basevertTable;
 	std::vector<Point3> targetvertTable;
@@ -129,6 +231,11 @@ void SetDracoMorphTargetPositionTable(Modifier* pMod, int chID, const std::vecto
 
 	targetPtTbl.clear();
 	for (auto i: mapTable) {
+		if (i < 0 || i >= static_cast<int>(basevertTable.size()) || i >= static_cast<int>(targetvertTable.size())) {
+			DbgAssert(!"Invalid morph target vertex index");
+			targetPtTbl.push_back(Point3(0.0f, 0.0f, 0.0f));
+			continue;
+		}
 		Point3 BasePT = basevertTable[i];
 		Point3 pt = targetvertTable[i];
 		targetPtTbl.push_back(pt - BasePT);
@@ -136,6 +243,7 @@ void SetDracoMorphTargetPositionTable(Modifier* pMod, int chID, const std::vecto
 }
 
 //========================================================================
+#endif
 // Generate morph target section of the primitive
 //========================================================================
 void glTFExporter_Core::CreateDracoMorphPrimitive(tinygltf::Primitive& primitive, Modifier* pMorphMod, std::vector<VertexProp>& VertPropTable)
@@ -146,14 +254,27 @@ void glTFExporter_Core::CreateDracoMorphPrimitive(tinygltf::Primitive& primitive
 		//Mesh* pTargetMesh = GetMorphTargetMesh(pMorphMod, i);
 		std::vector<Point3> targetPtTbl;
 
-		SetDracoMorphTargetPositionTable(pMorphMod, i, VertPropTable, targetPtTbl);
+		const Matrix3 offsetTM = s_pOffsetTM ? *s_pOffsetTM : Matrix3::Identity;
+
+		SetDracoMorphTargetPositionTable(pMorphMod, i, VertPropTable, m_scale, offsetTM, targetPtTbl);
 
 		/// TODO: needs to be validated: 
 		/// added empty morph target check to avoid null/dangling access later in processing
 		//if (targetPtTbl.empty()) continue;
-		if (targetPtTbl.empty() || targetPtTbl.size() != VertPropTable.size()) {
-			DbgAssert(!"Morph target position table size mismatch or empty.");
+		if (targetPtTbl.empty()) {
+			DbgAssert(!"Morph target position table is empty.");
 			continue;
+		}
+
+		// A morph target must have exactly as many entries as the POSITION accessor, i.e. the points really contained in the Draco blob
+		// (Edgebreaker may drop points, so this can be less than VertPropTable.size()).
+		{
+			const auto posIt = primitive.attributes.find("POSITION");
+			if (posIt != primitive.attributes.end() && posIt->second >= 0 && posIt->second < static_cast<int>(m_model.accessors.size())) {
+				const size_t posCount = m_model.accessors[posIt->second].count;
+				if (posCount > 0 && targetPtTbl.size() != posCount)
+					targetPtTbl.resize(posCount, Point3(0.0f, 0.0f, 0.0f));
+			}
 		}
 
 		//----------- Morph TargetPosition
@@ -161,7 +282,7 @@ void glTFExporter_Core::CreateDracoMorphPrimitive(tinygltf::Primitive& primitive
 			tinygltf::Accessor acc;// = Create_glTFAccessor();
 			acc.componentType = TINYGLTF_COMPONENT_TYPE_FLOAT;
 			acc.type = TINYGLTF_TYPE_VEC3;
-			acc.count = VertPropTable.size();
+			acc.count = targetPtTbl.size();
 			tinygltf::BufferView bfView;// = Create_glTFBufferView();
 			bfView.buffer = 0;
 			bfView.byteOffset = m_BufferByteOffset;
@@ -206,7 +327,7 @@ void glTFExporter_Core::CreateDracoMorphPrimitive(tinygltf::Primitive& primitive
 //========================================================================
 // Register position attribute buffer
 //========================================================================
-int CreatePosDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap, const Matrix3 &OffsetTM, float scale)
+int CreatePosDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap, const Matrix3 &OffsetTM, float scale)
 {
 	int numv = VertPropTable.size();// pMesh->numVerts;
 	int numf = faceIDTable.size();
@@ -277,7 +398,7 @@ int CreatePosDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::vector<int> &
 //========================================================================
 // Register normal attribute buffer
 //========================================================================
-int CreateNrmDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, MeshNormalSpec *pNrmSpec, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap)
+int CreateNrmDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, MeshNormalSpec *pNrmSpec, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap)
 {
 	int numv = VertPropTable.size();
 	int numf = faceIDTable.size();
@@ -346,7 +467,7 @@ int CreateNrmDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, MeshNormalSpec *pN
 //========================================================================
 // Register UV coordinate attribute buffer
 //========================================================================
-int CreateUVDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap, int mapCh)
+int CreateUVDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap, int mapCh)
 {
 	int numv = vertPropMap.size();
 	int numf = faceIDTable.size();
@@ -418,7 +539,7 @@ int CreateUVDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::vector<int> &f
 //========================================================================
 // Register tangent attribute buffer
 //========================================================================
-int CreateTangentDracoBuffer(draco::Mesh& dracoMesh, IGameMesh* pGameMesh, Mtl *pMtl, std::vector<int>& faceIDTable, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap, int mapCh)
+int CreateTangentDracoBuffer(draco::Mesh& dracoMesh, IGameMesh* pGameMesh, Mtl *pMtl, std::vector<int>& faceIDTable, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap, int mapCh)
 {
 	Matrix3 TangentTM;
 	GetTangentTM(pMtl, TangentTM);
@@ -501,7 +622,7 @@ int CreateTangentDracoBuffer(draco::Mesh& dracoMesh, IGameMesh* pGameMesh, Mtl *
 //========================================================================
 // Register vertex color attribute buffer
 //========================================================================
-int CreateColDracoBuffer(draco::Mesh& dracoMesh, Mesh* pMesh, std::vector<int>& faceIDTable, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap)
+int CreateColDracoBuffer(draco::Mesh& dracoMesh, Mesh* pMesh, std::vector<int>& faceIDTable, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap)
 {
 	const int numv = static_cast<int>(VertPropTable.size());
 	const int numf = static_cast<int>(faceIDTable.size());
@@ -566,7 +687,7 @@ int CreateColDracoBuffer(draco::Mesh& dracoMesh, Mesh* pMesh, std::vector<int>& 
 //========================================================================
 // Register skin joint attribute buffer
 //========================================================================
-int CreateJointDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, std::array<USHORT, 4> > &bTable, std::vector<int> &faceIDTable, ISkinContextData *pSkinMC, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap)
+int CreateJointDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, std::array<USHORT, 4> > &bTable, std::vector<int> &faceIDTable, ISkinContextData *pSkinMC, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap)
 {
 	unsigned int numv = VertPropTable.size();
 	unsigned int numf = faceIDTable.size();
@@ -585,7 +706,9 @@ int CreateJointDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, st
 	dracoMesh.attribute(jointAttrId)->SetExplicitMapping(numv);
 
 	for (uint32_t vIndex = 0; vIndex < numv; vIndex++) {
-		auto b = bTable[vIndex];
+		// bTable is keyed by the Max vertex index (VertexProp::originalIdx), NOT by the position in VertPropTable
+		const auto bIt = bTable.find(VertPropTable[vIndex].originalIdx);
+		const std::array<USHORT, 4> b = (bIt != bTable.end()) ? bIt->second : std::array<USHORT, 4>{ 0, 0, 0, 0 };
 		USHORT v[4];
 		v[0] = b[0];
 		v[1] = b[1];
@@ -638,7 +761,7 @@ int CreateJointDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, st
 //========================================================================
 // Register skin weight attribute buffer
 //========================================================================
-int CreateWeightDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, std::array<float, 4> > &wTable, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, std::map<int, int>& vertPropMap)
+int CreateWeightDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, std::array<float, 4> > &wTable, std::vector<int> &faceIDTable, std::vector<VertexProp>& VertPropTable, const VertPropMapRef& vertPropMap)
 {
 	unsigned int numv = VertPropTable.size();
 	unsigned int numf = faceIDTable.size();
@@ -655,7 +778,9 @@ int CreateWeightDracoBuffer(draco::Mesh &dracoMesh, Mesh *pMesh, std::map<int, s
 	const int weighttAttrId = dracoMesh.AddAttribute(dracoWeightAtr, false, numv);
 
 	for (uint32_t vIndex = 0; vIndex < numv; vIndex++) {
-		auto b = wTable[vIndex];
+		// wTable is keyed by the Max vertex index (VertexProp::originalIdx), NOT by the position in VertPropTable
+		const auto wIt = wTable.find(VertPropTable[vIndex].originalIdx);
+		const std::array<float, 4> b = (wIt != wTable.end()) ? wIt->second : std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f };
 		float v[4];
 		v[0] = b[0];
 		v[1] = b[1];
@@ -913,6 +1038,10 @@ bool glTFExporter_Core::CreateDracoMeshProp(tinygltf::Primitive &primitive, Mesh
 				}
 				std::array<float, 4> wa{ 0.0f, 0.0f, 0.0f, 0.0f };
 				std::array<USHORT, 4> ba{ 0, 0, 0, 0 };
+				if (numb == 0) {	// unassigned vertex: bind fully to the root bone, same as the uncompressed path
+					wa[0] = 1.0f;
+					ba[0] = static_cast<USHORT>(m_DracoSkinTopBoneID);
+				}
 				for (int j = 0; j < numb; j++) {
 					USHORT boneIdx = pSkinMC->GetAssignedBone(v[pp], j);
 					float w = pSkinMC->GetBoneWeight(v[pp], j);
@@ -1011,7 +1140,9 @@ bool glTFExporter_Core::CreateDracoMeshProp(tinygltf::Primitive &primitive, Mesh
 		/// This becomes invalid after the function returns (dangling pointer).
 		s_pDracoMesh = &dracoMesh; 
 		s_pBaseMesh = pMesh;
+		s_pOffsetTM = &OffsetTM;
 		CreateDracoMorphPrimitive(primitive, pMorphMod, VertPropTable);
+		s_pOffsetTM = nullptr;
 
 		s_pDracoMesh = nullptr;
 		s_pBaseMesh = nullptr;

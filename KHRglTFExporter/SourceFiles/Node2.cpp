@@ -370,6 +370,7 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 		//----------- Create Vertex table
 		bool dracoDone = false;
 		if (m_DracoCompress) {
+			m_DracoSkinTopBoneID = SkinTopBoneID;
 			dracoDone = CreateDracoMeshProp(primitive, pMesh, pNrmSpec, faceIDTable, VertPropTable, vertPropMap, propFlag, pMtl, pSkinMC, pMorphMod, offsetTM);
 			//GetMeshInfoXX(pMesh);
 		}
@@ -393,7 +394,9 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 				UINT* pIntIdx = (UINT*)((char*)ptr + bfView.byteOffset);
 				for (auto f : faceIDTable) {
 					for (int i = 0; i < 3; i++) {
-						auto idx = vertPropMap[f * 10 + i];
+						const auto idxIt = vertPropMap.find(f * 10 + i);
+						DbgAssert(idxIt != vertPropMap.end());
+						const auto idx = (idxIt != vertPropMap.end()) ? idxIt->second : 0;
 						if (dataSize < 65535)	*pShortIdx++ = idx;
 						else 					*pIntIdx++ = idx;
 					}
@@ -450,9 +453,9 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 					if (p.z < minPos.z)	minPos.z = p.z;
 
 					if (m_Mesh_quantization_Used) {
-						*pPosQ++ = round(p.x * quantScale);
-						*pPosQ++ = round(p.y * quantScale);
-						*pPosQ++ = round(p.z * quantScale);
+						*pPosQ++ = QuantizeClamped<SHORT>(p.x * quantScale);
+						*pPosQ++ = QuantizeClamped<SHORT>(p.y * quantScale);
+						*pPosQ++ = QuantizeClamped<SHORT>(p.z * quantScale);
 						*pPosQ++ = 0;
 					}
 					else {
@@ -463,12 +466,12 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 				}
 
 				if (m_Mesh_quantization_Used) {
-					acc.maxValues.push_back(round(maxPos.x * quantScale));
-					acc.maxValues.push_back(round(maxPos.y * quantScale));
-					acc.maxValues.push_back(round(maxPos.z * quantScale));
-					acc.minValues.push_back(round(minPos.x * quantScale));
-					acc.minValues.push_back(round(minPos.y  * quantScale));
-					acc.minValues.push_back(round(minPos.z  * quantScale));
+					acc.maxValues.push_back(QuantizeClamped<SHORT>(maxPos.x * quantScale));
+					acc.maxValues.push_back(QuantizeClamped<SHORT>(maxPos.y * quantScale));
+					acc.maxValues.push_back(QuantizeClamped<SHORT>(maxPos.z * quantScale));
+					acc.minValues.push_back(QuantizeClamped<SHORT>(minPos.x * quantScale));
+					acc.minValues.push_back(QuantizeClamped<SHORT>(minPos.y * quantScale));
+					acc.minValues.push_back(QuantizeClamped<SHORT>(minPos.z * quantScale));
 				}
 				else {
 					acc.maxValues.push_back(maxPos.x);
@@ -509,9 +512,9 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 				if (m_Mesh_quantization_Used) {
 					char* pNrmQ = (char*)((char*)ptr + bfView.byteOffset);
 					for (auto v : VertPropTable) {
-						*pNrmQ++ = round(v.normal.x * 127.0f);
-						*pNrmQ++ = round(v.normal.y * 127.0f);
-						*pNrmQ++ = round(v.normal.z * 127.0f);
+						*pNrmQ++ = QuantizeClamped<int8_t>(v.normal.x * 127.0f);
+						*pNrmQ++ = QuantizeClamped<int8_t>(v.normal.y * 127.0f);
+						*pNrmQ++ = QuantizeClamped<int8_t>(v.normal.z * 127.0f);
 						*pNrmQ++ = 0;
 					}
 				}
@@ -557,6 +560,7 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 				void* ptr = SecureMemory(bfView.byteLength);
 				float* pTan = (float*)((char*)ptr + bfView.byteOffset);
 				char* pTanQ = (char*)((char*)ptr + bfView.byteOffset);
+				if (m_Mesh_quantization_Used) acc.normalized = true;	// KHR_mesh_quantization: BYTE tangents must be normalized
 
 				for (auto v : VertPropTable) {
 					Point3 normal = pGameMesh->GetNormal(v.faceID, v.corner, TRUE);
@@ -571,10 +575,10 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 
 					float w = GetW(normal, tangent, bitangent);
 					if (m_Mesh_quantization_Used) {
-						*pTanQ++ = round(tangent.x * 127.0f);
-						*pTanQ++ = round(tangent.y * 127.0f);
-						*pTanQ++ = round(tangent.z * 127.0f);
-						*pTanQ++ = round(w * 127.0f);
+						*pTanQ++ = QuantizeClamped<int8_t>(tangent.x * 127.0f);
+						*pTanQ++ = QuantizeClamped<int8_t>(tangent.y * 127.0f);
+						*pTanQ++ = QuantizeClamped<int8_t>(tangent.z * 127.0f);
+						*pTanQ++ = QuantizeClamped<int8_t>(w * 127.0f);
 					}
 					else {
 						*pTan++ = tangent.x;
@@ -633,8 +637,8 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 					if (p.y < minUV.y)	minUV.y = p.y;
 
 					if (m_Mesh_quantization_Used) {
-						*pTexUVQ++ = (USHORT)round((p.x + quatInfo.uvmap1Offset.x) / quatInfo.uvmap1Scale);
-						*pTexUVQ++ = (USHORT)round((p.y + quatInfo.uvmap1Offset.y) / quatInfo.uvmap1Scale);
+						*pTexUVQ++ = QuantizeClamped<USHORT>((p.x + quatInfo.uvmap1Offset.x) / quatInfo.uvmap1Scale);
+						*pTexUVQ++ = QuantizeClamped<USHORT>((p.y + quatInfo.uvmap1Offset.y) / quatInfo.uvmap1Scale);
 					}
 					else{
 						*pTexUV++ = p.x;
@@ -704,8 +708,8 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 					if (p.y < minUV.y)	minUV.y = p.y;
 
 					if (m_Mesh_quantization_Used) {
-						*pTexUVQ++ = (USHORT)round((p.x + quatInfo.uvmap2Offset.x) / quatInfo.uvmap2Scale);
-						*pTexUVQ++ = (USHORT)round((p.y + quatInfo.uvmap2Offset.y) / quatInfo.uvmap2Scale);
+						*pTexUVQ++ = QuantizeClamped<USHORT>((p.x + quatInfo.uvmap2Offset.x) / quatInfo.uvmap2Scale);
+						*pTexUVQ++ = QuantizeClamped<USHORT>((p.y + quatInfo.uvmap2Offset.y) / quatInfo.uvmap2Scale);
 					}
 					else{
 						*pTexUV++ = p.x;
@@ -880,10 +884,10 @@ void glTFExporter_Core::ExCreateMeshData(INode* pNode, tinygltf::Node& node)
 					if (m_Mesh_quantization_Used) {
 						USHORT* pWeightQ = (USHORT*)((char*)ptr + bfView.byteOffset);
 						for (auto w : wTable) {
-							*pWeightQ++ = (USHORT)round(w[0] * 65535.0f);
-							*pWeightQ++ = (USHORT)round(w[1] * 65535.0f);
-							*pWeightQ++ = (USHORT)round(w[2] * 65535.0f);
-							*pWeightQ++ = (USHORT)round(w[3] * 65535.0f);
+							*pWeightQ++ = QuantizeClamped<USHORT>(w[0] * 65535.0f);
+							*pWeightQ++ = QuantizeClamped<USHORT>(w[1] * 65535.0f);
+							*pWeightQ++ = QuantizeClamped<USHORT>(w[2] * 65535.0f);
+							*pWeightQ++ = QuantizeClamped<USHORT>(w[3] * 65535.0f);
 						}
 					}
 					else {
