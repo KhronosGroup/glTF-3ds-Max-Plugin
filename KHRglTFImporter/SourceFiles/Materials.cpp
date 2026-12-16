@@ -32,6 +32,7 @@
 #endif
 
 #include <filesystem>
+#include <fstream>
 namespace fs = std::filesystem;
 
 //=============================================================================
@@ -51,6 +52,66 @@ static std::string SanitizeFileName(const char* name, bool* changed = nullptr)
 		}
 	}
 	return s;
+}
+
+//=============================================================================
+// True when the file at 'path' already exists and its content is byte-identical to the given data
+static bool FileHasContent(const tstring& path, const void* data, size_t size)
+{
+	std::error_code ec;
+	const auto fileSize = fs::file_size(fs::path(path), ec);
+	if (ec || fileSize != size) return false;
+
+	std::ifstream in(fs::path(path), std::ios::binary);	// default share mode allows reading while others have the file open
+	if (!in) return false;
+
+	char buf[65536];
+	const char* p = static_cast<const char*>(data);
+	size_t remaining = size;
+	while (remaining > 0) {
+		const size_t n = remaining < sizeof(buf) ? remaining : sizeof(buf);
+		in.read(buf, static_cast<std::streamsize>(n));
+		if (static_cast<size_t>(in.gcount()) != n) return false;
+		if (memcmp(buf, p, n) != 0) return false;
+		p += n;
+		remaining -= n;
+	}
+	return true;
+}
+
+//=============================================================================
+// Writes an extracted image to disk. The file name is the same on every import of the same glTF, so the target may still be held open
+// (Max texture loaders, antivirus, indexer) from a previous import and fail with a sharing violation.
+// 1. an existing file with identical content is reused without writing
+// 2. otherwise the target is written; when that fails, up to 9 alternative names (name_1.ext, name_2.ext ...) are tried
+// On success 'path' holds the file that was written/reused
+static bool WriteTextureFile(tstring& path, const void* data, size_t size)
+{
+	const fs::path orig(path);
+	for (int attempt = 0; attempt < 10; attempt++) {
+		tstring candStr = path;
+		if (attempt > 0) {
+			fs::path cand = orig;
+			cand.replace_filename(orig.stem().native() + _T("_") + to_tstring(attempt) + orig.extension().native());
+			candStr = cand.native();
+		}
+
+		if (FileHasContent(candStr, data, size)) {
+			path = candStr;
+			return true;
+		}
+
+		FILE* fp = nullptr;
+		if (_tfopen_s(&fp, candStr.c_str(), _T("wb")) == 0 && fp) {
+			const bool written = (fwrite(data, size, 1, fp) == 1);
+			fclose(fp);
+			if (written) {
+				path = candStr;
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 tstring glTFImporter_Core::CreateTextureFileName(cgltf_texture* tex, tstring &originalFname)
@@ -139,20 +200,13 @@ tstring glTFImporter_Core::CreateTextureFileName(cgltf_texture* tex, tstring &or
 				sprintf_s(buf, MAX_PATH, "%s_%d.%s", base_name, (UINT)m_TextureMap.size(), type);
 				strcpy_s(base_name, MAX_PATH, buf);
 			}
-			char name[MAX_PATH];
-			sprintf_s(name, MAX_PATH, "%s\\%s", WStringToString(m_WorkImageFolder).c_str(), base_name);
+			tstring outPath = (fs::path(m_WorkImageFolder) / StringToWString(base_name)).native();
 
-			FILE* fp = nullptr;
-			errno_t err = fopen_s(&fp, name, "wb");
-			
-			if (err || !fp) { free(out_data); return _T(""); }
-
-			const bool written = (fwrite(out_data, ByteSize, 1, fp) == 1);
-			fclose(fp);
-			
+			// reuse an identical existing file, or write under an alternative name when the target is locked
+			const bool written = WriteTextureFile(outPath, out_data, ByteSize);
 			free(out_data);
 			if (!written) return _T("");
-			fname = StringToWString(name);
+			fname = outPath;
 			m_EmbedFormat = TRUE;
 		}
 		else {
@@ -265,17 +319,12 @@ tstring glTFImporter_Core::CreateTextureFileName(cgltf_texture* tex, tstring &or
 		}
 		//char name[MAX_PATH];
 		//sprintf(name, "%s\\%s", WStringToString(m_WorkImageFolder).c_str(), base_name);
-		fname = m_WorkImageFolder + tstring(_T("\\")) + str;
+		fname = (fs::path(m_WorkImageFolder) / str).native();
 
-		FILE* fp = nullptr;
-		errno_t err = _tfopen_s(&fp, fname.c_str(), _T("wb"));
-		bool written = false;
-		if (fp && err == 0) {
-			written = (fwrite(ptr, size, 1, fp) == 1);
-			fclose(fp);
-		}
+		// the file name is the same on every import of this glTF, so it may still be held open by Max or a scanner from a previous import:
+		// reuse an identical existing file, otherwise write under an alternative name when the target is locked
 		// a texture that could not be written must not be returned as a valid file name
-		if (!written) return _T("");
+		if (!WriteTextureFile(fname, ptr, size)) return _T("");
 		//fname = StringToWString(name);
 
 		m_EmbedFormat = TRUE;
